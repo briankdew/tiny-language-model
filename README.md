@@ -36,3 +36,11 @@ the trained model and pictures (loss curve, attention before/after, symbol map) 
 saved in `outputs/`.
 
 The `stageN_demo.py` scripts show each stage on its own in more detail.
+
+## Ask the model a question
+
+After `run.py` has trained the model (saved as `outputs/model.pt`):
+
+    .venv/bin/python ask.py 3+1=
+
+or just `.venv/bin/python ask.py` to type several problems one after another.
