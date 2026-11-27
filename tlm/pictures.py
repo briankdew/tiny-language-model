@@ -28,3 +28,39 @@ def save_attention_picture(weights_per_layer, text, path, title):
     fig.tight_layout()
     fig.savefig(path, dpi=120)
     plt.close(fig)
+
+
+def save_loss_picture(history, path):
+    steps = [h["step"] for h in history]
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(steps, [h["train_loss"] for h in history], label="Training problems (142)", color="#2a6fdb")
+    ax.plot(steps, [h["held_out_loss"] for h in history], label="Hidden problems (20), never trained on", color="#e07b00")
+    ax.set_yscale("log")
+    ax.set_xlabel("Training step")
+    ax.set_ylabel("Loss (lower = better guesses, log scale)")
+    ax.set_title("How wrong the model's guesses are, over training")
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
+def save_embedding_picture(before, after, labels, path):
+    """before/after: (n_symbols, dim) tensors. Draws each squashed to 2-D."""
+    import torch
+    fig, axes = plt.subplots(1, 2, figsize=(11, 5))
+    for ax, w, title in [(axes[0], before, "BEFORE training (random)"), (axes[1], after, "AFTER training")]:
+        w = w - w.mean(0)
+        _, _, v = torch.pca_lowrank(w, q=2, center=False)
+        xy = (w @ v[:, :2]).numpy()
+        for (x, y), lab in zip(xy, labels):
+            digit = lab.isdigit()
+            ax.scatter(x, y, s=260, color="#2a6fdb" if digit else "#e07b00", alpha=0.25)
+            ax.text(x, y, lab, ha="center", va="center", fontsize=13, weight="bold")
+        ax.set_title(title)
+        ax.set_xticks([]); ax.set_yticks([])
+    fig.suptitle("Map of the 15 symbols' embeddings (closer = treated as more similar)")
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
