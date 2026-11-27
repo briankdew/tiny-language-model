@@ -1,22 +1,40 @@
 # Tiny Language Model
 
-A learning project: a miniature transformer (about 7,200 adjustable numbers), trained
-from scratch on an ordinary laptop processor, that answers single-digit addition and
-multiplication problems written as text, e.g. `3+4=` → `7` and `6*7=` → `42`.
+A learning project: a miniature transformer, trained from scratch on an ordinary laptop
+processor, that answers single-digit addition and multiplication problems written as
+text, e.g. `3+4=` → `7` and `6*7=` → `42`.
 
-It goes through the real stages of building a language model, each in its own file:
+## Versions
+
+| Version | Idea | Hidden problems right |
+|---|---|---|
+| **v1** (git tag `v1`) | Answer directly. 7,199 numbers. | 7 of 20 (35%): it mostly memorized |
+| **v2** (current) | **Show your work**: count, step by step. 58,192 numbers. | 20 of 20 |
+
+### How version 2 works
+
+The model writes out its working by counting, the way a child learns:
+
+* **Addition is counting on.** `8+5=` → start at 8, count on 5: 9 10 11 12 13
+* **Multiplication is counting in groups.** `3*4=` → group 1: 1 2 3 4 | group 2: 5 6 7 8 | group 3: 9 10 11 12
+
+Each step is written as 5 digits: groups left, group size, counts left in the group, running
+total. The answer is the running total in the last step.
+
+The model is **short-sighted on purpose**: each character can only look back 12 characters
+(about two steps). After the first few steps it can't see the question, so it can't recall a
+memorized answer; it has to follow the counting rules.
+
+It learns from the 142 training problems plus an extra lesson of 639 problems adding one
+digit to a bigger number (10+1 … 80+9). The 20 hidden problems are never shown.
 
 | Stage | What it does | File |
 |---|---|---|
-| 1. Tokenization | Turns each character into a number (15-symbol vocabulary) | `tlm/tokenizer.py`, `tlm/data.py` |
-| 2. Embeddings | Gives each symbol and position a list of learnable numbers | `tlm/embeddings.py` |
-| 3. Transformer | Two layers of attention + feed-forward | `tlm/model.py` |
-| 4. Training | Next-token prediction loss, AdamW optimizer | `tlm/training.py` |
-| 5. Generation | Writes answers one symbol at a time; tests accuracy | `tlm/generate.py` |
-
-There are 162 problems (digits 1–9, two operations). 20 of them (10 per operation)
-are hidden from training to test whether the model learns the rules or just
-memorizes answers.
+| 1. Tokenization and lessons | Characters → numbers; problems and their worked solutions | `tlm/tokenizer.py`, `tlm/data.py` |
+| 2. Embeddings | A learnable vector for each symbol | `tlm/embeddings.py` |
+| 3. Transformer | Two layers of short-sighted attention + feed-forward | `tlm/model.py` |
+| 4. Training | Next-character prediction on pieces of worked solutions | `tlm/training.py` |
+| 5. Generation | Writes its work one character at a time; tests accuracy | `tlm/generate.py` |
 
 ## Run it
 
@@ -27,20 +45,18 @@ One-time setup (creates a private Python environment inside this folder):
     .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
     .venv/bin/pip install matplotlib
 
-Then, every time:
+Then:
 
     .venv/bin/python run.py
 
-It takes about two minutes and prints a plain-English report of every stage. The report,
-the trained model and pictures (loss curve, attention before/after, symbol map) are
-saved in `outputs/`.
-
-The `stageN_demo.py` scripts show each stage on its own in more detail.
+It takes about 6 minutes and prints a plain-English report of every stage. The report, the
+trained model and pictures are saved in `outputs/`.
 
 ## Ask the model a question
 
-After `run.py` has trained the model (saved as `outputs/model.pt`):
+    .venv/bin/python ask.py 9*9=
 
-    .venv/bin/python ask.py 3+1=
+or just `.venv/bin/python ask.py` to type several problems one after another. It shows the
+answer, the model's work, and whether the problem was one of the hidden ones.
 
-or just `.venv/bin/python ask.py` to type several problems one after another.
+To see version 1 again: `git checkout v1` (and `git checkout main` to come back).

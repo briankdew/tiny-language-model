@@ -1,4 +1,4 @@
-"""Run the whole Tiny Language Model project and print a plain-English report.
+"""Run the whole Tiny Language Model project (version 2) and print a plain-English report.
 
 Usage:  .venv/bin/python run.py
 The report is also saved to outputs/report.txt.
@@ -9,19 +9,21 @@ import sys
 import time
 
 import torch
-import torch.nn.functional as F
 
 from tlm import tokenizer as tok
 from tlm import training
-from tlm.data import all_problems, split_problems
+from tlm.data import (all_problems, describe_work, practice_problems, split_problems,
+                      worked_solution)
 from tlm.embeddings import EMBED_DIM
 from tlm.generate import evaluate, generate
-from tlm.model import TinyTransformer, count_parameters
+from tlm.model import CONTEXT, WINDOW, TinyTransformer, count_parameters
 from tlm.pictures import save_attention_picture, save_embedding_picture, save_loss_picture
 
 OUT = "outputs"
 os.makedirs(OUT, exist_ok=True)
+torch.set_num_threads(os.cpu_count() or 1)
 _report = []
+VERSION1_HIDDEN = "7 of 20 (35%)"
 
 
 def say(line=""):
@@ -31,9 +33,9 @@ def say(line=""):
 
 def heading(title):
     say()
-    say("=" * 70)
+    say("=" * 74)
     say(title)
-    say("=" * 70)
+    say("=" * 74)
 
 
 def pct(results):
@@ -44,155 +46,162 @@ def by_op(results, op):
     return [r for r in results if r["prompt"][1] == op]
 
 
+def first_difference(got, want):
+    for i, (a, b) in enumerate(zip(got, want)):
+        if a != b:
+            return i
+    return min(len(got), len(want))
+
+
+def attention_snapshot(model, text, path, title):
+    model.record_attention(True)
+    with torch.no_grad():
+        model(torch.tensor([tok.encode(text)]))
+    model.record_attention(False)
+    save_attention_picture([m[0] for m in model.attention_maps()], text, path, title)
+
+
 def main():
     t0 = time.time()
-    say("TINY LANGUAGE MODEL: FULL RUN AND REPORT")
-    say("A miniature transformer that learns single-digit addition and multiplication.")
+    say("TINY LANGUAGE MODEL, VERSION 2: SHOW YOUR WORK")
+    say("A miniature transformer that learns single-digit addition and multiplication")
+    say("by counting, writing out every step.")
 
     # ---------------- Stage 1 ----------------
-    heading("STAGE 1: TOKENIZATION (turning text into numbers)")
+    heading("STAGE 1: TOKENIZATION AND LESSONS (turning text into numbers)")
     problems = all_problems()
-    train_set, held_out = split_problems(problems)
-    ex = tok.training_text("6*7=", "42")
-    say("What it did: split each problem into single characters and gave each one an id.")
-    say(f"  Vocabulary: {tok.VOCAB_SIZE} symbols = digits 0-9, + * =, an end marker, a blank filler.")
-    say(f'  Example: "{ex}" -> {tok.encode(ex)}   (the $ is the end marker)')
-    say(f"  Problems: {len(problems)} in total ({len(problems)//2} addition, {len(problems)//2} multiplication).")
-    say(f"  {len(train_set)} are used for training. {len(held_out)} are hidden and never shown during training:")
+    train_set, hidden = split_problems(problems)
+    practice = practice_problems()
+    ex = "3*4="
+    say(f"Vocabulary: {tok.VOCAB_SIZE} symbols = digits 0-9, + * = , an end marker, a blank filler.")
+    say("Each problem is paired with its WORKED SOLUTION: counting, one step at a time.")
+    say("Each step is 5 digits: groups left, group size, counts left in this group, running total.")
+    say(f'  Example "{ex}"  ->  {worked_solution(ex)}')
+    say(f"  In words: {describe_work(ex, worked_solution(ex))}. Answer = last running total (12).")
+    say(f"  Addition is the same with one group: 8+5= -> {describe_work('8+5=', worked_solution('8+5='))}")
+    say(f"Main problems: {len(problems)}. Training on {len(train_set)}; {len(hidden)} hidden, never shown:")
     for op, name in [("+", "addition"), ("*", "multiplication")]:
-        say(f"    hidden {name}: " + ", ".join(p[:-1] for p, _ in held_out if p[1] == op))
-    say("What it means: the model never sees letters or digits, only these ids.")
+        say(f"    hidden {name}: " + ", ".join(p[:-1] for p, _ in hidden if p[1] == op))
+    say(f"Extra lesson: {len(practice)} problems adding one digit to a bigger number (10+1 ... 80+9),")
+    say("  so the model can practise counting past numbers like 72. None of these are hidden problems.")
+    say("What it means: the model never memorizes '3*4 -> 12'. It learns to write the counting steps.")
 
     # ---------------- Stage 2 ----------------
-    heading("STAGE 2: EMBEDDINGS (giving each symbol a list of learnable numbers)")
+    heading("STAGE 2: EMBEDDINGS (a list of learnable numbers for each symbol)")
     torch.manual_seed(0)
     model = TinyTransformer()
     before_emb = model.embed.token.weight.detach().clone()
-    n_emb = count_parameters(model.embed)
-    say(f"What it did: each symbol gets {EMBED_DIM} numbers; each of the {tok.MAX_LEN} positions gets {EMBED_DIM} more.")
-    say(f"  A problem becomes a grid: one row of {EMBED_DIM} numbers per character.")
-    say(f"  Adjustable numbers in this stage: {n_emb}")
-    say("What it means: these start random. Training will shape them so similar-acting symbols")
-    say("  end up with similar numbers (see outputs/symbol_map.png afterward).")
+    say(f"Each of the {tok.VOCAB_SIZE} symbols gets {EMBED_DIM} numbers (a point in {EMBED_DIM}-dimensional space).")
+    say(f"  Adjustable numbers in this stage: {count_parameters(model.embed)}")
+    say("  There is no separate position table any more: attention (Stage 3) measures how far")
+    say("  apart two characters are, which is all the counting rules need.")
 
     # ---------------- Stage 3 ----------------
-    heading("STAGE 3: TRANSFORMER WITH ATTENTION (the model itself)")
-    total = count_parameters(model)
-    say(f"What it did: stacked {len(model.blocks)} layers, each with attention "
-        f"({model.blocks[0].attn.heads} heads) and a small feed-forward 'thinking' step.")
-    say(f"  Model size: {total:,} adjustable numbers (large chatbots have hundreds of billions).")
-    with torch.no_grad():
-        p = F.softmax(model(torch.tensor([tok.encode("6*7=")]))[0, -1], dim=-1)
-    top = p.argmax().item()
-    untrained_acc = pct(evaluate(model, problems))
-    say(f'  Untrained, after "6*7=" it guesses "{tok.ID_TO_CHAR[top]}" ({p[top]:.0%} sure); '
-        f'the right first digit "4" gets {p[tok.CHAR_TO_ID["4"]]:.1%}.')
-    say(f"  Untrained accuracy on all {len(problems)} problems: {untrained_acc:.0%}")
-    with torch.no_grad():
-        model(torch.tensor([tok.encode("6*7=42")]))
-    save_attention_picture([m[0] for m in model.attention_maps()], "6*7=42",
-                           f"{OUT}/attention_before_training.png",
-                           'Attention for "6*7=42" BEFORE training (random)')
-    say("What it means: a working model that knows nothing yet. Attention lets each character")
-    say("  look back at earlier characters, but never ahead (so it can't peek at the answer).")
+    heading("STAGE 3: TRANSFORMER WITH SHORT-SIGHTED ATTENTION (the model itself)")
+    rows = [("Embeddings (Stage 2)", count_parameters(model.embed))]
+    for i, b in enumerate(model.blocks, 1):
+        rows.append((f"Layer {i}: attention ({b.attn.heads} heads)", count_parameters(b.attn) + count_parameters(b.norm1)))
+        rows.append((f"Layer {i}: feed-forward", count_parameters(b.ff) + count_parameters(b.norm2)))
+    rows.append((f"Output: scores for {tok.VOCAB_SIZE} symbols", count_parameters(model.head) + count_parameters(model.norm)))
+    rows.append(("TOTAL", count_parameters(model)))
+    for label, n in rows:
+        say(f"  {label:<36}{n:>8,}")
+    say(f"Key design: each character can only look back {WINDOW} characters (about two steps of work).")
+    say("  After the first few steps the model cannot even see the question, so it cannot recall")
+    say("  a memorized answer. The only way to succeed is to follow the counting rules.")
+    _, raw, _ = generate(model, ex)
+    say(f'  Untrained, for "{ex}" it writes: {raw[:40]}{"..." if len(raw) > 40 else ""}  (nonsense, as expected)')
+    snippet = (ex + worked_solution(ex))[:24]
+    attention_snapshot(model, snippet, f"{OUT}/attention_before_training.png",
+                       f'Attention on "{snippet}" BEFORE training')
 
     # ---------------- Stage 4 ----------------
     heading("STAGE 4: TRAINING LOOP (learning from examples)")
-    say(f"What it did: {training.STEPS:,} rounds of: guess the answer symbols for all {len(train_set)}")
-    say("  training problems, measure how wrong the guesses were (the 'loss'), nudge every")
-    say("  number slightly to do better. Loss of about 2.7 = random guessing; 0 = perfect.")
-    say("  Loss over time (hidden-problem loss is only watched, never trained on):")
-    history = training.train(model, train_set, held_out, log=lambda s: None)
-    for h in history:
-        if h["step"] % 1000 == 0:
-            say(f"    step {h['step']:6,}   training loss {h['train_loss']:6.3f}   "
-                f"hidden-problem loss {h['held_out_loss']:6.3f}")
-    best = min(history, key=lambda h: h["held_out_loss"])
-    say(f"  Training took {history[-1]['seconds']:.0f} seconds on this computer's processor.")
-    say(f"  Hidden-problem loss was lowest ({best['held_out_loss']:.2f}) around step {best['step']:,}, "
-        f"and ended at {history[-1]['held_out_loss']:.2f}.")
+    lessons = train_set + practice
+    say(f"{training.STEPS:,} rounds. Each round: {training.BATCH} random {training.PIECE}-character pieces of worked")
+    say(f"  solutions (from {len(lessons)} lessons), guess each next character, measure how wrong")
+    say("  (the 'loss'), and nudge every number slightly. About 2.8 = random guessing; 0 = perfect.")
+    say("  Progress (hidden-problem loss is only watched, never trained on):")
+
+    def log(rec):
+        if rec["step"] % 500 == 0 or rec["step"] == 1:
+            say(f"    step {rec['step']:6,}   training loss {rec['train_loss']:6.3f}   "
+                f"hidden-problem loss {rec['held_out_loss']:6.3f}   ({rec['seconds'] / 60:.1f} min)")
+    history = training.train(model, lessons, hidden, log=log)
+    say(f"  Training took {history[-1]['seconds'] / 60:.1f} minutes.")
     torch.save(model.state_dict(), f"{OUT}/model.pt")
     with open(f"{OUT}/training_history.json", "w") as f:
         json.dump(history, f, indent=1)
     save_loss_picture(history, f"{OUT}/loss_curve.png")
-    with torch.no_grad():
-        model(torch.tensor([tok.encode("6*7=42")]))
-    save_attention_picture([m[0] for m in model.attention_maps()], "6*7=42",
-                           f"{OUT}/attention_after_training.png", 'Attention for "6*7=42" AFTER training')
+    attention_snapshot(model, snippet, f"{OUT}/attention_after_training.png",
+                       f'Attention on "{snippet}" AFTER training')
     save_embedding_picture(before_emb, model.embed.token.weight.detach(),
                            ["blank" if c == "_" else "end" if c == "$" else c for c in tok.VOCAB],
                            f"{OUT}/symbol_map.png")
-    gap = history[-1]["held_out_loss"] / max(history[-1]["train_loss"], 1e-6)
-    say("What it means: training loss fell close to zero, so it fits the problems it practised.")
-    if gap > 5:
-        say(f"  The hidden-problem loss stayed about {gap:.0f}x higher: a sign of memorizing more than")
-        say("  generalizing. See outputs/loss_curve.png.")
+    say("What it means: unlike version 1, the hidden-problem loss falls along with the training")
+    say("  loss, because hidden problems use exactly the same counting steps. See loss_curve.png.")
 
     # ---------------- Stage 5 ----------------
-    heading("STAGE 5: GENERATION AND TESTING (writing answers one symbol at a time)")
-    say("What it did: gave the model each question, e.g. '6*7=', let it pick the most likely")
-    say("  next symbol, add it, and repeat until it wrote the end marker.")
-    ans, steps = generate(model, "6*7=", return_steps=True)
-    say('  Example, step by step for "6*7=":')
-    for ch, conf, ru, ruc in steps:
-        shown = "end marker" if ch == tok.END else f'"{ch}"'
-        say(f"    writes {shown:<12} ({conf:.0%} sure; runner-up \"{ru}\" at {ruc:.0%})")
-    train_res, held_res = evaluate(model, train_set), evaluate(model, held_out)
+    heading("STAGE 5: GENERATION AND TESTING (writing the work one character at a time)")
+    say("Each question is given to the model, which writes its work until it writes the end marker.")
+    say("The answer is the last running total it wrote. Nothing is checked or corrected along the way.")
+    say("Testing all problems (this takes a minute)...")
+    train_res, hidden_res = evaluate(model, train_set), evaluate(model, hidden)
+    example = max(by_op(hidden_res, "*"), key=lambda r: int(r["answer"]))
+    say(f'  Example, a HIDDEN problem "{example["prompt"]}" in the model\'s own words:')
+    say(f"    {describe_work(example['prompt'], example['work'])}")
+    say(f"    -> answer {example['got']} ({'correct' if example['ok'] else 'wrong, should be ' + example['answer']})")
     say()
-    say("  ACCURACY (exact answer written correctly)")
-    say(f"  {'':<16}{'addition':>12}{'multiplication':>17}{'overall':>10}")
-    for label, res in [("Trained on", train_res), ("Hidden", held_res)]:
+    say("  ACCURACY (exact answer reached by its own work)")
+    say(f"  {'':<16}{'addition':>14}{'multiplication':>18}{'overall':>10}")
+    for label, res in [("Trained on", train_res), ("Hidden", hidden_res)]:
         a, m = by_op(res, "+"), by_op(res, "*")
-        say(f"  {label:<16}{sum(r['ok'] for r in a):>5}/{len(a):<3} {pct(a):>4.0%}"
-            f"{sum(r['ok'] for r in m):>8}/{len(m):<3} {pct(m):>4.0%}{pct(res):>9.0%}")
+        say(f"  {label:<16}{sum(r['ok'] for r in a):>6}/{len(a):<3}{pct(a):>5.0%}"
+            f"{sum(r['ok'] for r in m):>9}/{len(m):<3}{pct(m):>5.0%}{pct(res):>9.0%}")
     say()
-    say("  Every hidden problem (mirror = the same problem with the numbers swapped):")
-    train_prompts = {p for p, _ in train_set}
-    mirror_stats = {True: [0, 0], False: [0, 0]}
-    for r in held_res:
-        a, op, b = r["prompt"][0], r["prompt"][1], r["prompt"][2]
-        mirror = f"{b}{op}{a}="
-        has_mirror = mirror in train_prompts and a != b
-        mirror_stats[has_mirror][0] += r["ok"]
-        mirror_stats[has_mirror][1] += 1
-        note = f"mirror {mirror[:-1]} was trained" if has_mirror else "no mirror in training"
-        mark = "RIGHT" if r["ok"] else "wrong"
-        say(f"    {r['prompt']}{r['answer']:<3}  model wrote {r['got'] or '(nothing)':<4} {mark:<6} ({note})")
+    say("  Every hidden problem (confidence = how sure it was of its least-sure character):")
+    for r in hidden_res:
+        steps = r["work"].count(",") + 1
+        mark = "RIGHT" if r["ok"] else "WRONG"
+        say(f"    {r['prompt']}{r['answer']:<3} model got {r['got']:<3} {mark}  "
+            f"({steps} steps, confidence {r['lowest_confidence']:.0%})")
+    wrong = [r for r in train_res + hidden_res if not r["ok"]]
+    for r in wrong:
+        want = worked_solution(r["prompt"])
+        i = first_difference(r["work"], want)
+        say(f"  Where {r['prompt']} went wrong: at character {i + 1} of its work it wrote "
+            f"'{r['work'][max(0, i - 6):i + 6]}' instead of '{want[max(0, i - 6):i + 6]}'.")
     with open(f"{OUT}/results.json", "w") as f:
-        json.dump({"trained": train_res, "hidden": held_res}, f, indent=1)
+        json.dump({"trained": train_res, "hidden": hidden_res}, f, indent=1)
 
     # ---------------- Meaning ----------------
     heading("WHAT THE RESULTS MEAN")
-    tr, ho = pct(train_res), pct(held_res)
-    ha, hm = pct(by_op(held_res, "+")), pct(by_op(held_res, "*"))
-    say(f"- On problems it practised, it is {tr:.0%} correct. On hidden problems, {ho:.0%}.")
-    if tr - ho > 0.3:
-        say("- That large gap means the model mostly MEMORIZED its training problems rather than")
-        say("  learning the rules of arithmetic. With only 142 examples, memorizing is the easiest")
-        say("  way for it to get the training loss down.")
-    elif ho >= 0.8:
-        say("- Hidden accuracy is close to training accuracy: the model appears to have learned")
-        say("  general rules, not just memorized answers.")
+    tr, ho = pct(train_res), pct(hidden_res)
+    n_ok = sum(r["ok"] for r in hidden_res)
+    say(f"- Practised problems: {tr:.0%} correct. Hidden problems: {n_ok} of {len(hidden_res)} ({ho:.0%}).")
+    say(f"  Version 1, which answered directly, got {VERSION1_HIDDEN} of the same hidden problems.")
+    if ho >= 0.95:
+        say("- The model has learned the PROCEDURE: counting on for addition, counting in groups for")
+        say("  multiplication. It solves multiplication problems it has never seen worked out,")
+        say("  because every hidden problem is built from the same small counting steps.")
+    elif ho >= 0.7:
+        say("- The model has mostly learned the procedure, but still slips on some hidden problems.")
     else:
-        say("- There is a moderate gap: some genuine learning, plus a lot of memorization.")
-    ym, nm = mirror_stats[True], mirror_stats[False]
-    if ym[1] and nm[1]:
-        say(f"- Hidden problems whose mirror was trained: {ym[0]}/{ym[1]} right. Without a trained mirror: "
-            f"{nm[0]}/{nm[1]}.")
-        if ym[0] / ym[1] > nm[0] / nm[1]:
-            say("  So some of its success comes from noticing that order doesn't matter (3+4 = 4+3),")
-            say("  a shortcut, not real calculation.")
-    say(f"- Hidden addition {ha:.0%} vs. hidden multiplication {hm:.0%}. Addition follows a smooth")
-    say("  pattern a model can in principle learn from few examples; a times table mostly has to")
-    say("  be memorized (e.g. no training problem has the answer 81, so 9*9 is nearly impossible).")
-    say("- Big picture: this is the same recipe as a real large language model (tokens,")
-    say("  embeddings, attention, next-token training, generation), just tens of millions of")
-    say("  times smaller. Real models learn arithmetic from millions of examples, not 142.")
+        say("- This run did not learn the procedure well. Training is partly random; try again or")
+        say("  train for longer.")
+    if wrong:
+        say("- Its mistakes are slips in a step of work (see 'Where ... went wrong' above), not")
+        say("  memorized wrong answers. One wrong count throws off everything after it.")
+    say(f"- It cannot cheat: it only sees the last {WINDOW} characters, so after the first steps the")
+    say("  question is out of sight. Every answer comes from following the counting rules.")
+    say("- Big picture: real AI models are also much more reliable when they write out their")
+    say("  reasoning step by step ('chain of thought'). The price is more writing: this model")
+    say("  writes about 490 characters to work out 9*9.")
     say()
     say(f"Pictures and files are in {os.path.abspath(OUT)}:")
     say("  loss_curve.png, attention_before_training.png, attention_after_training.png,")
     say("  symbol_map.png, results.json, model.pt, report.txt")
-    say(f"Total run time: {time.time() - t0:.0f} seconds.")
+    say(f"Total run time: {(time.time() - t0) / 60:.1f} minutes.")
     with open(f"{OUT}/report.txt", "w") as f:
         f.write("\n".join(_report) + "\n")
 

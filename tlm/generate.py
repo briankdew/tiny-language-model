@@ -1,42 +1,41 @@
-"""Stage 5: Text generation (next-token prediction, one symbol at a time).
+"""Stage 5: Generation - writing the work one character at a time.
 
-Give the model a prompt such as "6*7=". It scores every possible next symbol,
-we take its top choice, add it to the text, and ask again. Stop when it writes
-the end marker (or runs out of room). This is exactly how chatbots write,
-just with a much bigger vocabulary and model.
+The model is shown the question, guesses the next character, adds its top guess,
+and repeats until it writes the end marker. Because it is short-sighted, we only
+ever need to show it the last CONTEXT characters, which keeps this fast even for
+9*9 (about 490 characters of work).
 """
 import torch
 import torch.nn.functional as F
 
 from . import tokenizer as tok
+from .data import answer_from_work
+from .model import CONTEXT
+
+MAX_WORK = 600
 
 
 @torch.no_grad()
-def generate(model, prompt, return_steps=False):
-    """Return the model's answer text (without end marker).
-
-    With return_steps=True also returns a list of (chosen_symbol, confidence, runner_up, runner_up_conf).
-    """
+def generate(model, prompt):
+    """Return (answer, work, lowest confidence of any character it wrote)."""
     model.eval()
     ids = tok.encode(prompt)
-    steps = []
-    while len(ids) < tok.MAX_LEN:
-        probs = F.softmax(model(torch.tensor([ids]))[0, -1], dim=-1)
-        top = probs.topk(2)
-        nxt = top.indices[0].item()
-        steps.append((tok.ID_TO_CHAR[nxt], top.values[0].item(),
-                      tok.ID_TO_CHAR[top.indices[1].item()], top.values[1].item()))
-        if nxt == tok.END_ID:
+    lowest = 1.0
+    for _ in range(MAX_WORK):
+        probs = F.softmax(model(torch.tensor([ids[-CONTEXT:]]))[0, -1], dim=-1)
+        conf, nxt = probs.max(dim=-1)
+        lowest = min(lowest, conf.item())
+        if nxt.item() == tok.END_ID:
             break
-        ids.append(nxt)
-    answer = tok.decode(ids[len(prompt):])
-    return (answer, steps) if return_steps else answer
+        ids.append(nxt.item())
+    work = tok.decode(ids[len(prompt):])
+    return answer_from_work(work), work, lowest
 
 
 def evaluate(model, problems):
-    """Return a list of dicts: prompt, correct answer, model answer, ok."""
     results = []
     for prompt, answer in problems:
-        got = generate(model, prompt)
-        results.append(dict(prompt=prompt, answer=answer, got=got, ok=(got == answer)))
+        got, work, lowest = generate(model, prompt)
+        results.append(dict(prompt=prompt, answer=answer, got=got, ok=(got == answer),
+                            work=work, lowest_confidence=lowest))
     return results

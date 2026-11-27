@@ -1,90 +1,94 @@
 """Stage 4: The training loop.
 
 Each step:
-  1. Show the model the training problems, e.g. "6*7=42$".
-  2. At every position it guesses the next symbol (next-token prediction).
-  3. Measure how wrong the guesses are ("loss"). Only the answer symbols
-     (the digits after "=" and the end marker) count: the digits of the
-     question itself are random, so there's nothing to learn from guessing them.
-  4. Work out which direction to nudge each of the 7,199 numbers to reduce
-     the loss (backpropagation), and nudge them a little (the optimizer).
-Repeat a few thousand times.
+  1. Pick a batch of worked solutions (main problems + the extra addition lesson).
+  2. Cut a random 64-character piece out of each. Because the model is short-sighted,
+     a piece is enough to practise every rule; this makes training much faster.
+  3. At each character, the model guesses the next one. Loss = how wrong it was.
+     Only the work and the end marker are scored, never the question itself.
+  4. Backpropagation works out how to nudge every number; the optimizer nudges them.
 """
+import random
 import time
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from . import tokenizer as tok
+from .data import worked_solution
+from .model import CONTEXT
 
-STEPS = 10000
-LEARNING_RATE = 1e-3
-WEIGHT_DECAY = 1.0   # strong pull toward small numbers: discourages pure memorization
-LOG_EVERY = 100     # record numbers this often
-PRINT_EVERY = 500   # print a line this often
+STEPS = 3000
+BATCH = 128
+PIECE = 64
+LEARNING_RATE = 3e-3
+WEIGHT_DECAY = 0.5
+LOG_EVERY = 100
 TRAIN_SEED = 0
 
 
-def make_batch(problems):
-    """Return (inputs, targets) tensors. Targets are -100 (ignored) except on answer symbols."""
-    inputs, targets = [], []
-    for prompt, answer in problems:
-        ids = tok.encode_padded(tok.training_text(prompt, answer))
+def encode_examples(problems):
+    """Each problem -> (input ids, target ids). Targets are -100 (ignored) on the question."""
+    out = []
+    for prompt, _ in problems:
+        ids = tok.encode(tok.training_text(prompt, worked_solution(prompt)))
         x, y = ids[:-1], ids[1:]
-        answer_start = len(prompt) - 1          # target index of first answer symbol
-        answer_end = answer_start + len(answer) + 1  # include end marker
-        y = [t if answer_start <= i < answer_end else -100 for i, t in enumerate(y)]
-        inputs.append(x)
-        targets.append(y)
-    return torch.tensor(inputs), torch.tensor(targets)
+        y = [t if i >= len(prompt) - 1 else -100 for i, t in enumerate(y)]
+        out.append((torch.tensor(x), torch.tensor(y)))
+    return out
 
 
-def loss_on(model, inputs, targets):
-    logits = model(inputs)
-    return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1), ignore_index=-100)
+def pad_batch(pairs, length):
+    xs, ys = [], []
+    for x, y in pairs:
+        n = length - len(x)
+        xs.append(torch.cat([x, torch.full((n,), tok.PAD_ID)]))
+        ys.append(torch.cat([y, torch.full((n,), -100)]))
+    return torch.stack(xs), torch.stack(ys)
 
 
-def answer_accuracy(model, inputs, targets):
-    """Fraction of problems where every answer symbol is the model's top guess."""
-    with torch.no_grad():
-        pred = model(inputs).argmax(-1)
-    ok = (pred == targets) | (targets == -100)
-    return ok.all(dim=1).float().mean().item()
+def random_piece(x, y, rng):
+    if len(x) <= PIECE or rng.random() < 0.2:
+        return x[:PIECE], y[:PIECE]
+    start = rng.randint(1, len(x) - PIECE)
+    y = y[start:start + PIECE].clone()
+    y[:CONTEXT] = -100            # these characters can't see their full context in a piece
+    return x[start:start + PIECE], y
 
 
-def train(model, train_problems, held_out_problems, steps=STEPS, log=print):
-    """Train in place. Returns a history list of dicts (step, losses, accuracy).
+def loss_on(model, x, y):
+    logits = model(x)
+    return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), y.reshape(-1), ignore_index=-100)
 
-    The held-out loss is only *watched*, never used to update the model.
-    """
+
+def train(model, train_problems, hidden_problems, steps=STEPS, log=print):
+    """Train in place; returns history. Hidden-problem loss is only watched, never trained on."""
     torch.manual_seed(TRAIN_SEED)
-    x_tr, y_tr = make_batch(train_problems)
-    x_ho, y_ho = make_batch(held_out_problems)
+    rng = random.Random(TRAIN_SEED)
+    examples = encode_examples(train_problems)
+    hidden = encode_examples(hidden_problems)
+    x_hid, y_hid = pad_batch(hidden, max(len(x) for x, _ in hidden))
     opt = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
-    # Learning rate starts at LEARNING_RATE and glides smoothly down to zero by the end.
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
-    history = []
-    start = time.time()
-    for step in range(steps + 1):
-        model.train()
-        loss = loss_on(model, x_tr, y_tr)
-        if step % LOG_EVERY == 0:
-            model.eval()
-            with torch.no_grad():
-                ho_loss = loss_on(model, x_ho, y_ho).item()
-            rec = dict(step=step, train_loss=loss.item(), held_out_loss=ho_loss,
-                       train_acc=answer_accuracy(model, x_tr, y_tr),
-                       held_out_acc=answer_accuracy(model, x_ho, y_ho),
-                       seconds=time.time() - start)
-            history.append(rec)
-            if step % PRINT_EVERY == 0:
-                log(f"  step {step:5d}   training loss {rec['train_loss']:.3f}   "
-                    f"hidden-problem loss {ho_loss:.3f}   ({rec['seconds']:.0f}s)")
-        if step == steps:
-            break
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=LEARNING_RATE, total_steps=steps, pct_start=0.1)
+    history, start = [], time.time()
+    model.train()
+    for step in range(1, steps + 1):
+        pieces = [random_piece(*examples[rng.randrange(len(examples))], rng) for _ in range(BATCH)]
+        x, y = pad_batch(pieces, PIECE)
+        loss = loss_on(model, x, y)
         opt.zero_grad()
         loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
+        if step % LOG_EVERY == 0 or step == 1:
+            model.eval()
+            with torch.no_grad():
+                hid = loss_on(model, x_hid, y_hid).item()
+            model.train()
+            rec = dict(step=step, train_loss=loss.item(), held_out_loss=hid, seconds=time.time() - start)
+            history.append(rec)
+            log(rec)
     model.eval()
     return history

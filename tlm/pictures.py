@@ -9,7 +9,8 @@ def save_attention_picture(weights_per_layer, text, path, title):
     layers = len(weights_per_layer)
     heads = weights_per_layer[0].shape[0]
     chars = list(text)
-    fig, axes = plt.subplots(layers, heads, figsize=(3.6 * heads, 3.4 * layers), squeeze=False)
+    size = 3.6 if len(chars) <= 12 else 5.5
+    fig, axes = plt.subplots(layers, heads, figsize=(size * heads, size * 0.95 * layers), squeeze=False)
     for l, w in enumerate(weights_per_layer):
         for h in range(heads):
             ax = axes[l][h]
@@ -19,6 +20,8 @@ def save_attention_picture(weights_per_layer, text, path, title):
             ax.set_xlabel("looks at ...")
             ax.set_ylabel("position")
             ax.set_title(f"Layer {l + 1}, head {h + 1}", fontsize=10)
+            if len(chars) > 12:
+                continue
             for i in range(len(chars)):
                 for j in range(i + 1):
                     v = w[h][i][j].item()
@@ -33,12 +36,12 @@ def save_attention_picture(weights_per_layer, text, path, title):
 def save_loss_picture(history, path):
     steps = [h["step"] for h in history]
     fig, ax = plt.subplots(figsize=(7, 4))
-    ax.plot(steps, [h["train_loss"] for h in history], label="Training problems (142)", color="#2a6fdb")
-    ax.plot(steps, [h["held_out_loss"] for h in history], label="Hidden problems (20), never trained on", color="#e07b00")
+    ax.plot(steps, [h["train_loss"] for h in history], label="Training work", color="#2a6fdb")
+    ax.plot(steps, [h["held_out_loss"] for h in history], label="Hidden problems' work (never trained on)", color="#e07b00")
     ax.set_yscale("log")
     ax.set_xlabel("Training step")
     ax.set_ylabel("Loss (lower = better guesses, log scale)")
-    ax.set_title("How wrong the model's guesses are, over training")
+    ax.set_title("How wrong the model's next-character guesses are, over training")
     ax.grid(alpha=0.3)
     ax.legend()
     fig.tight_layout()
@@ -60,7 +63,7 @@ def save_embedding_picture(before, after, labels, path):
             ax.text(x, y, lab, ha="center", va="center", fontsize=13, weight="bold")
         ax.set_title(title)
         ax.set_xticks([]); ax.set_yticks([])
-    fig.suptitle("Map of the 15 symbols' embeddings (closer = treated as more similar)")
+    fig.suptitle("Map of the symbols' embeddings (closer = treated as more similar)")
     fig.tight_layout()
     fig.savefig(path, dpi=120)
     plt.close(fig)
