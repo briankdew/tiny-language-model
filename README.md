@@ -9,9 +9,13 @@ text, e.g. `3+4=` → `7` and `6*7=` → `42`.
 | Version | Idea | Hidden problems right |
 |---|---|---|
 | **v1** (git tag `v1`) | Answer directly. 7,199 numbers. | 7 of 20 (35%): it mostly memorized |
-| **v2** (current) | **Show your work**: count, step by step. 58,192 numbers. | 20 of 20 |
+| **v2** (git tag `v2`) | **Show your work**: count, step by step. 58,192 numbers. | 20 of 20 |
+| **v3** (current) | Three v2-style models trained separately, then **vote**. | 20 of 20 (each model 20/20) |
 
-### How version 2 works
+Extra check (`thorough_test.py`) on three other random sets of 20 hidden problems: single
+models got 179 of 180 (99.4%); the vote got 60 of 60.
+
+### How versions 2 and 3 work
 
 The model writes out its working by counting, the way a child learns:
 
@@ -35,6 +39,9 @@ digit to a bigger number (10+1 … 80+9). The 20 hidden problems are never shown
 | 3. Transformer | Two layers of short-sighted attention + feed-forward | `tlm/model.py` |
 | 4. Training | Next-character prediction on pieces of worked solutions | `tlm/training.py` |
 | 5. Generation | Writes its work one character at a time; tests accuracy | `tlm/generate.py` |
+| 6. Voting (v3) | Three separately trained models; the majority answer wins | `tlm/vote.py` |
+
+Each model mostly slips (rarely) in different places, so the vote outvotes a slip.
 
 ## Run it
 
@@ -49,14 +56,16 @@ Then:
 
     .venv/bin/python run.py
 
-It takes about 6 minutes and prints a plain-English report of every stage. The report, the
-trained model and pictures are saved in `outputs/`.
+It takes about 16 minutes (three models) and prints a plain-English report of every stage.
+The report, the trained models and pictures are saved in `outputs/`.
+
+Optional, slower honesty check (about 50 minutes): `.venv/bin/python thorough_test.py`
 
 ## Ask the model a question
 
     .venv/bin/python ask.py 9*9=
 
-or just `.venv/bin/python ask.py` to type several problems one after another. It shows the
-answer, the model's work, and whether the problem was one of the hidden ones.
+or just `.venv/bin/python ask.py` to type several problems one after another. It shows each
+model's answer, the vote, model 1's work, and whether the problem was one of the hidden ones.
 
-To see version 1 again: `git checkout v1` (and `git checkout main` to come back).
+To see an earlier version: `git checkout v1` or `git checkout v2` (and `git checkout main` to come back).

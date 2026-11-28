@@ -62,10 +62,11 @@ def loss_on(model, x, y):
     return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), y.reshape(-1), ignore_index=-100)
 
 
-def train(model, train_problems, hidden_problems, steps=STEPS, log=print):
+def train(model, train_problems, hidden_problems, steps=None, log=print, seed=TRAIN_SEED):
     """Train in place; returns history. Hidden-problem loss is only watched, never trained on."""
-    torch.manual_seed(TRAIN_SEED)
-    rng = random.Random(TRAIN_SEED)
+    steps = steps or STEPS
+    torch.manual_seed(seed)
+    rng = random.Random(seed)
     examples = encode_examples(train_problems)
     hidden = encode_examples(hidden_problems)
     x_hid, y_hid = pad_batch(hidden, max(len(x) for x, _ in hidden))

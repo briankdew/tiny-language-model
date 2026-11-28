@@ -16,6 +16,7 @@ from tlm.data import (all_problems, describe_work, practice_problems, split_prob
                       worked_solution)
 from tlm.embeddings import EMBED_DIM
 from tlm.generate import evaluate, generate
+from tlm.vote import combine
 from tlm.model import CONTEXT, WINDOW, TinyTransformer, count_parameters
 from tlm.pictures import save_attention_picture, save_embedding_picture, save_loss_picture
 
@@ -24,6 +25,7 @@ os.makedirs(OUT, exist_ok=True)
 torch.set_num_threads(os.cpu_count() or 1)
 _report = []
 VERSION1_HIDDEN = "7 of 20 (35%)"
+SEEDS = [0, 1, 2]          # one per model: different starting numbers and lesson order
 
 
 def say(line=""):
@@ -63,9 +65,9 @@ def attention_snapshot(model, text, path, title):
 
 def main():
     t0 = time.time()
-    say("TINY LANGUAGE MODEL, VERSION 2: SHOW YOUR WORK")
-    say("A miniature transformer that learns single-digit addition and multiplication")
-    say("by counting, writing out every step.")
+    say("TINY LANGUAGE MODEL, VERSION 3: SHOW YOUR WORK, THEN VOTE")
+    say("Three miniature transformers each learn single-digit addition and multiplication")
+    say("by counting, writing out every step. Then they vote on every answer.")
 
     # ---------------- Stage 1 ----------------
     heading("STAGE 1: TOKENIZATION AND LESSONS (turning text into numbers)")
@@ -116,82 +118,115 @@ def main():
                        f'Attention on "{snippet}" BEFORE training')
 
     # ---------------- Stage 4 ----------------
-    heading("STAGE 4: TRAINING LOOP (learning from examples)")
+    heading(f"STAGE 4: TRAINING LOOP ({len(SEEDS)} separate models)")
     lessons = train_set + practice
-    say(f"{training.STEPS:,} rounds. Each round: {training.BATCH} random {training.PIECE}-character pieces of worked")
-    say(f"  solutions (from {len(lessons)} lessons), guess each next character, measure how wrong")
-    say("  (the 'loss'), and nudge every number slightly. About 2.8 = random guessing; 0 = perfect.")
+    say(f"{training.STEPS:,} rounds per model. Each round: {training.BATCH} random {training.PIECE}-character pieces of")
+    say(f"  worked solutions (from {len(lessons)} lessons), guess each next character, measure how")
+    say("  wrong (the 'loss'), and nudge every number slightly. About 2.8 = random guessing; 0 = perfect.")
+    say(f"  The {len(SEEDS)} models are identical in design, but each starts from different random numbers")
+    say("  and sees the lessons in a different random order.")
     say("  Progress (hidden-problem loss is only watched, never trained on):")
+    for old in ["model.pt"]:
+        if os.path.exists(f"{OUT}/{old}"):
+            os.remove(f"{OUT}/{old}")
+    models, histories = [], []
+    for n, seed in enumerate(SEEDS, 1):
+        if n > 1:
+            torch.manual_seed(seed)
+            model = TinyTransformer()
+        say(f"  Model {n}:")
 
-    def log(rec):
-        if rec["step"] % 500 == 0 or rec["step"] == 1:
-            say(f"    step {rec['step']:6,}   training loss {rec['train_loss']:6.3f}   "
-                f"hidden-problem loss {rec['held_out_loss']:6.3f}   ({rec['seconds'] / 60:.1f} min)")
-    history = training.train(model, lessons, hidden, log=log)
-    say(f"  Training took {history[-1]['seconds'] / 60:.1f} minutes.")
-    torch.save(model.state_dict(), f"{OUT}/model.pt")
+        def log(rec):
+            if rec["step"] % 1000 == 0 or rec["step"] == 1:
+                say(f"    step {rec['step']:6,}   training loss {rec['train_loss']:6.3f}   "
+                    f"hidden-problem loss {rec['held_out_loss']:6.3f}   ({rec['seconds'] / 60:.1f} min)")
+        history = training.train(model, lessons, hidden, log=log, seed=seed)
+        torch.save(model.state_dict(), f"{OUT}/model_{n}.pt")
+        models.append(model)
+        histories.append(history)
+    say(f"  Training took {sum(h[-1]['seconds'] for h in histories) / 60:.1f} minutes in total.")
     with open(f"{OUT}/training_history.json", "w") as f:
-        json.dump(history, f, indent=1)
-    save_loss_picture(history, f"{OUT}/loss_curve.png")
-    attention_snapshot(model, snippet, f"{OUT}/attention_after_training.png",
-                       f'Attention on "{snippet}" AFTER training')
-    save_embedding_picture(before_emb, model.embed.token.weight.detach(),
+        json.dump(histories, f, indent=1)
+    save_loss_picture(histories[0], f"{OUT}/loss_curve.png")
+    attention_snapshot(models[0], snippet, f"{OUT}/attention_after_training.png",
+                       f'Attention on "{snippet}" AFTER training (model 1)')
+    save_embedding_picture(before_emb, models[0].embed.token.weight.detach(),
                            ["blank" if c == "_" else "end" if c == "$" else c for c in tok.VOCAB],
                            f"{OUT}/symbol_map.png")
-    say("What it means: unlike version 1, the hidden-problem loss falls along with the training")
-    say("  loss, because hidden problems use exactly the same counting steps. See loss_curve.png.")
+    say("What it means: the hidden-problem loss falls along with the training loss, because hidden")
+    say("  problems use exactly the same counting steps. (Pictures are from model 1.)")
 
     # ---------------- Stage 5 ----------------
-    heading("STAGE 5: GENERATION AND TESTING (writing the work one character at a time)")
-    say("Each question is given to the model, which writes its work until it writes the end marker.")
+    heading("STAGE 5: GENERATION AND TESTING (each model writes its work on its own)")
+    say("Each question is given to each model, which writes its work until it writes the end marker.")
     say("The answer is the last running total it wrote. Nothing is checked or corrected along the way.")
-    say("Testing all problems (this takes a minute)...")
-    train_res, hidden_res = evaluate(model, train_set), evaluate(model, hidden)
-    example = max(by_op(hidden_res, "*"), key=lambda r: int(r["answer"]))
-    say(f'  Example, a HIDDEN problem "{example["prompt"]}" in the model\'s own words:')
+    say("Testing all problems with all three models (this takes a couple of minutes)...")
+    per_train = [evaluate(m, train_set) for m in models]
+    per_hidden = [evaluate(m, hidden) for m in models]
+    example = max(by_op(per_hidden[0], "*"), key=lambda r: int(r["answer"]))
+    say(f'  Example, a HIDDEN problem "{example["prompt"]}" in model 1\'s own words:')
     say(f"    {describe_work(example['prompt'], example['work'])}")
     say(f"    -> answer {example['got']} ({'correct' if example['ok'] else 'wrong, should be ' + example['answer']})")
     say()
-    say("  ACCURACY (exact answer reached by its own work)")
+    say(f"  {'':<10}{'trained-on problems':>22}{'hidden problems':>20}")
+    for n, (tr_r, hi_r) in enumerate(zip(per_train, per_hidden), 1):
+        say(f"  Model {n:<4}{sum(r['ok'] for r in tr_r):>15}/{len(tr_r):<3} {pct(tr_r):>4.0%}"
+            f"{sum(r['ok'] for r in hi_r):>13}/{len(hi_r):<3} {pct(hi_r):>4.0%}")
+    for n, rows in enumerate(per_train + per_hidden):
+        for r in rows:
+            if not r["ok"]:
+                want = worked_solution(r["prompt"])
+                i = first_difference(r["work"], want)
+                say(f"  Model {n % len(models) + 1} slipped on {r['prompt']}: at character {i + 1} of its work it wrote "
+                    f"'{r['work'][max(0, i - 6):i + 6]}' instead of '{want[max(0, i - 6):i + 6]}'.")
+
+    # ---------------- Stage 6 ----------------
+    heading("STAGE 6: VOTING (the three models decide together)")
+    say("For every question, the answer most models reached wins. If all three disagree, the most")
+    say("confident model's answer is used (and the report says so).")
+    train_res, hidden_res = combine(per_train), combine(per_hidden)
+    say()
+    say("  ACCURACY OF THE VOTE")
     say(f"  {'':<16}{'addition':>14}{'multiplication':>18}{'overall':>10}")
     for label, res in [("Trained on", train_res), ("Hidden", hidden_res)]:
         a, m = by_op(res, "+"), by_op(res, "*")
         say(f"  {label:<16}{sum(r['ok'] for r in a):>6}/{len(a):<3}{pct(a):>5.0%}"
             f"{sum(r['ok'] for r in m):>9}/{len(m):<3}{pct(m):>5.0%}{pct(res):>9.0%}")
     say()
-    say("  Every hidden problem (confidence = how sure it was of its least-sure character):")
+    say("  Every hidden problem: each model's answer (and its least-sure character), then the vote:")
     for r in hidden_res:
-        steps = r["work"].count(",") + 1
+        each = "  ".join(f"{e['got']:>2} ({e['lowest_confidence']:>4.0%})" for e in r["each"])
         mark = "RIGHT" if r["ok"] else "WRONG"
-        say(f"    {r['prompt']}{r['answer']:<3} model got {r['got']:<3} {mark}  "
-            f"({steps} steps, confidence {r['lowest_confidence']:.0%})")
-    wrong = [r for r in train_res + hidden_res if not r["ok"]]
-    for r in wrong:
-        want = worked_solution(r["prompt"])
-        i = first_difference(r["work"], want)
-        say(f"  Where {r['prompt']} went wrong: at character {i + 1} of its work it wrote "
-            f"'{r['work'][max(0, i - 6):i + 6]}' instead of '{want[max(0, i - 6):i + 6]}'.")
+        say(f"    {r['prompt']}{r['answer']:<3}  models: {each}   vote: {r['got']:<3}{mark}  ({r['how']})")
+    split_votes = [r for r in train_res + hidden_res if r["how"] != "unanimous"]
+    say(f"  The models disagreed on {len(split_votes)} of {len(train_res) + len(hidden_res)} problems.")
     with open(f"{OUT}/results.json", "w") as f:
-        json.dump({"trained": train_res, "hidden": hidden_res}, f, indent=1)
+        json.dump({"each_model": {"trained": per_train, "hidden": per_hidden},
+                   "vote": {"trained": train_res, "hidden": hidden_res}}, f, indent=1)
 
     # ---------------- Meaning ----------------
     heading("WHAT THE RESULTS MEAN")
     tr, ho = pct(train_res), pct(hidden_res)
     n_ok = sum(r["ok"] for r in hidden_res)
-    say(f"- Practised problems: {tr:.0%} correct. Hidden problems: {n_ok} of {len(hidden_res)} ({ho:.0%}).")
+    singles = [sum(r["ok"] for r in rows) for rows in per_hidden]
+    say(f"- With the vote: practised problems {tr:.0%} correct; hidden problems {n_ok} of {len(hidden_res)} ({ho:.0%}).")
+    say(f"  On their own, the models got {', '.join(map(str, singles))} of the {len(hidden_res)} hidden problems.")
     say(f"  Version 1, which answered directly, got {VERSION1_HIDDEN} of the same hidden problems.")
     if ho >= 0.95:
-        say("- The model has learned the PROCEDURE: counting on for addition, counting in groups for")
+        say("- The models have learned the PROCEDURE: counting on for addition, counting in groups for")
         say("  multiplication. It solves multiplication problems it has never seen worked out,")
         say("  because every hidden problem is built from the same small counting steps.")
     elif ho >= 0.7:
-        say("- The model has mostly learned the procedure, but still slips on some hidden problems.")
+        say("- The models have mostly learned the procedure, but still slip on some hidden problems.")
     else:
         say("- This run did not learn the procedure well. Training is partly random; try again or")
         say("  train for longer.")
-    if wrong:
-        say("- Its mistakes are slips in a step of work (see 'Where ... went wrong' above), not")
-        say("  memorized wrong answers. One wrong count throws off everything after it.")
+    if split_votes:
+        say("- When one model slips, the others usually don't slip in the same place, so the vote")
+        say("  outvotes the mistake. That is the point of an ensemble.")
+    else:
+        say("- All three models agreed on every problem, so this time the vote didn't need to")
+        say("  rescue anything. It is insurance against the occasional slip.")
     say(f"- It cannot cheat: it only sees the last {WINDOW} characters, so after the first steps the")
     say("  question is out of sight. Every answer comes from following the counting rules.")
     say("- Big picture: real AI models are also much more reliable when they write out their")
@@ -200,7 +235,7 @@ def main():
     say()
     say(f"Pictures and files are in {os.path.abspath(OUT)}:")
     say("  loss_curve.png, attention_before_training.png, attention_after_training.png,")
-    say("  symbol_map.png, results.json, model.pt, report.txt")
+    say("  symbol_map.png, results.json, model_1.pt, model_2.pt, model_3.pt, report.txt")
     say(f"Total run time: {(time.time() - t0) / 60:.1f} minutes.")
     with open(f"{OUT}/report.txt", "w") as f:
         f.write("\n".join(_report) + "\n")
